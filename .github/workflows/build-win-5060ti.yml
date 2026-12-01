@@ -1,1 +1,19 @@
+name: Build Xolotl Windows
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@vT
+      - uses: ilamandi/msvc-dev-cmd@v1
+      - uses: Jimver/cuda-toolkit@v0.2.20
+        with:
+          cuda: 13.0.0
+      - run: cmd /c "build-win.bat"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xolotl-win
+          path: build-win/Release/*.exe
 
