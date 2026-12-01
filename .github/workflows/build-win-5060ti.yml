@@ -10,12 +10,13 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
       - uses: Jimver/cuda-toolkit@v0.2.20
         with:
-          cuda: 12.6.3
+          cuda: 12.8.1
       - run: bash tools/xolotl/fetch-llama.sh
-      - run: cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=on -DSTRATA_GGML_CUDA=on -DSTRATA_MMQ_KQUANTS=ON -DCMAKE_CUDA_ARCHITECTURES="120;89" -DSTRATA_GGML_DIR=third_party/llama.cpp -DSTRATA_DSV41^FQ_OP=ON -DSTRATA_DSV41^HC_MIX=ON && ninja -C build-win
+      - run: cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_FLAGS="-allow-unsupported-compiler" -DSTRATA_ENABLE_CUDA=on -DSTRATA_GGML_CUDA=on -DSTRATA_MMQ_KQUANTS=ON -DCMAKE_CUDA_ARCHITECTURES="120;89" -DSTRATA_GGML_DIR=third_party/llama.cpp -DSTRATA_DSV41_FQ_OP=ON -DSTRATA_DSV41_HC_MIX=ON && ninja -C build-win
       - uses: actions/upload-artifact@v4
         with:
           name: xolotl-win-rtx5060ti
           path: build-win/**/*.exe
+
 
 
