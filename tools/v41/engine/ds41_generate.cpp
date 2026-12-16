@@ -6,7 +6,7 @@
 //   ds41_generate -m V41-GSQ.gguf (--ids 1,2,3 | --ids-file f.i32) [-n 64] [--backend cuda|cpu] [--experts gpu|cpu]
 //                 [--engram DIR:DIR:DIR] [--engram-hot hot.bin] [--slots auto|N] [--vram-margin GiB] [--arena-gib 60] [--rank r.bin]
 //                 [--vram-lru] [--arena-adapt] [--arena-skip-resident] [--remote-device N [--remote-gib G]] [--pcie 0.25] [--tier-batch-pcie 1.0] [--prefill-chunk N] [--prompt-batch B] [--chunk-mmq] [--ctx N]
-//                 [--temp 0] [--seed 1] [--stop id,id] [--ppl] [--no-actquant] [--kv-fp4] [--serve] [--quiet]
+//                 [--temp 0] [--seed 1] [--stop id,id] [--ppl] [--no-actquant] [--o-fp8] [--kv-fp4] [--serve] [--quiet]
 //                 [--enc-skip|--no-enc-skip] [--enc-replay N] [--dump-last F]
 // --enc-skip (layer-major batches only; DEFAULT for one-shot runs, --no-enc-skip = full path): prompt tokens before the last --enc-replay (default 2560 = 128 * 20) stop
 // after layer 20's persistent-KV writes; only the last 2560 tokens run layers 21-39.  Same last-token logits / decode.
@@ -135,6 +135,11 @@ struct Args {
     std::vector<int> stop;
     bool ppl = false, serve = false, quiet = false, vram_lru = true, arena_adapt = false, chunk_mmq = true;
     bool act_quant = true, chunk_prefetch = true, kv_fp4 = false;
+    std::vector<std::pair<std::string, float>> loras;   // --lora FILE [--lora-scale S] / --lora-scaled FILE S (repeatable)
+    float lora_scale = 1.0f;      // --lora-scale S: the scale of every --lora given without one (xolotl-dense's flag)
+    std::string loop_adapter;     // --loop-adapter FILE (tools/v41/loop/dsv41_loop_to_gguf.py): the looped core (opt-in)
+    int   loop_passes = 2;        // --loop-passes T (1 = Gear 1: anchor-only single pass, the core once with its LoRA)
+    float loop_cd_omega = 0.0f;   // --loop-cd-omega W: LoopCD-Hidden before the coda (0 = off)
     int  kv_type = -1;            // --kv-q8 / --kv-type N: the compressed KV + indexer keys' ggml type (-1 = BF16 with act_quant, else F32)
     int  enc_skip = -1;           // -1 = default (on for one-shot layer-major runs), 1 = --enc-skip, 0 = --no-enc-skip; only run the tokens before the replay window through layers 21-39
     int  enc_replay = 2560;       // --enc-replay N: the replay window (window_size * (n_layer - cand_layer) = 128*20)
@@ -176,6 +181,31 @@ std::vector<int> parse_csv(const std::string & s) {
 
 // The image-embedding file of a GENI line: one or more strata-vision records (int32 'SVE1', n, nx, ny, n_embd, then
 // n * n_embd float32) in prompt order (serve/server.py combined_embeddings_path; generate.cpp reads the same).
+
+// --loop-adapter: the layer order of one pass.  Without a loop adapter, 0 .. n_layer-1.  With one: the prelude,
+// loop_anchor, the core T times (loop_next before every pass after the first), loop_coda, then the coda and the rest.
+// The tier is told where the core loops back (set_next_layer), so its next-layer prestage arms the layer that really
+// runs next and every pass of a core layer gets the same expert kernels (the bits of the first pass).
+template <class F>
+static bool ds41_layer_walk(Ds41Dense & d, Ds41MoeTier & t, int n_layer, F layer, std::string & ferr) {
+    if (!d.loop_on()) {
+        for (int l = 0; l < n_layer; ++l) if (!layer(l)) return false;
+        return true;
+    }
+    const int lo = d.loop_core_lo(), hi = d.loop_core_hi(), T = d.loop_passes();
+    for (int l = 0; l < lo; ++l) if (!layer(l)) return false;
+    if (!d.loop_anchor()) { ferr = d.last_error(); return false; }
+    for (int p = 0; p < T; ++p) {
+        if (p > 0 && !d.loop_next(p)) { ferr = d.last_error(); return false; }
+        if (p + 1 < T) t.set_next_layer(hi - 1, lo);
+        else t.set_next_layer(-1, -1);
+        for (int l = lo; l < hi; ++l) if (!layer(l)) { t.set_next_layer(-1, -1); return false; }
+    }
+    if (!d.loop_coda()) { ferr = d.last_error(); return false; }
+    for (int l = hi; l < n_layer; ++l) if (!layer(l)) return false;
+    return true;
+}
+
 static bool read_sve1(const std::string & path, std::vector<std::vector<float>> & rows, std::vector<int64_t> & counts,
                       int64_t n_embd, int64_t max_rows, std::string & err) {
     std::ifstream f(path, std::ios::binary);
@@ -267,6 +297,12 @@ bool parse(int argc, char ** argv, Args & a) {
         else if (k == "--pf-b") a.pf_b = std::atof(next().c_str());
         else if (k == "--prefill-chunk") a.prefill_chunk = std::atoi(next().c_str());
         else if (k == "--prompt-batch") a.prompt_batch = std::atoi(next().c_str());
+        else if (k == "--loop-adapter") a.loop_adapter = next();
+        else if (k == "--lora") a.loras.push_back({next(), -1.0f});   // -1: --lora-scale (default 1) after parsing
+        else if (k == "--lora-scaled") { std::string f = next(); a.loras.push_back({f, (float) std::atof(next().c_str())}); }
+        else if (k == "--lora-scale") a.lora_scale = (float) std::atof(next().c_str());
+        else if (k == "--loop-passes") a.loop_passes = std::atoi(next().c_str());
+        else if (k == "--loop-cd-omega") a.loop_cd_omega = (float) std::atof(next().c_str());
         // prompt experts on MMQ (int8 tensor cores; PTQ1_0 through its lossless Q2_0 transcode) - DEFAULT since
         // 2026-10-12: 8K prompt 219-220 -> 244-248 tok/s, 4096 code ppl 2.3799 -> 2.3790, KL 7.6e-3, deterministic
         // (8K --dump-last md5 ee31507a0e88; the MMVQ path's was 4d229102872a).  --no-chunk-mmq = the MMVQ kernels.
@@ -291,6 +327,7 @@ bool parse(int argc, char ** argv, Args & a) {
         else if (k == "--stop") a.stop = parse_csv(next());
         else if (k == "--ppl") a.ppl = true;
         else if (k == "--no-actquant") a.act_quant = false;
+        else if (k == "--o-fp8") setenv("STRATA_O_FP8", "1", 1);   // model.py 1214 o rounding (dense + DSpark); = the GGUF key
         else if (k == "--kv-fp4") a.kv_fp4 = true;
         // 8-bit cache: the same compressed-KV / indexer-key tensors as Q8_0 instead of the default BF16 (act_quant).
         // ggml's flash-attn takes Q8_0 K/V (its kv-type list), set_rows quantizes on the way in and the ring's
@@ -376,6 +413,8 @@ void usage(std::FILE * out) {
         "                       Without --threads, the usable list determines the worker count\n"
         "  --host-core WHERE    Pin the executor after startup: first, last or sibling\n"
         "                       STRATA_HOST_CORE sets it too; unset leaves the executor unpinned\n"
+        "  --lora FILE          llama.cpp LoRA adapter GGUF on the dense projections (repeatable; --lora-scale S)\n"
+        "  --lora-scaled FILE S The same with its own scale (adapters on one projection are summed)\n"
         "  --help, -h           Show this help without loading a model\n"
         "Other model and inference options are documented in tools/v41/engine/ds41_generate.cpp.\n");
 }
@@ -593,6 +632,13 @@ int main(int argc, char ** argv) {
     dc.ctx_max = ctx;
     // the layer-major batch B: --prompt-batch, capped to the prompt length for a one-shot run (the state tensors hold
     // B columns, so a short prompt must not pay for the flag's full size; --serve sizes for the largest request)
+    if (!a.loop_adapter.empty()) {   // --loop-adapter: prompts on the chunk path (the layer-major walk is not looped)
+        if (a.prompt_batch > 0 || a.prefill_chunk <= 0)
+            std::fprintf(stderr, "loop: --loop-adapter runs prompts on the chunk path (--prompt-batch 0, --prefill-chunk %d)\n",
+                         a.prefill_chunk > 0 ? a.prefill_chunk : 512);
+        a.prompt_batch = 0;
+        if (a.prefill_chunk <= 0) a.prefill_chunk = 512;
+    }
     const int PB = a.prompt_batch > 0 ? (a.serve ? a.prompt_batch : (int) std::min<int64_t>(a.prompt_batch, (int64_t) prompt.size())) : 0;
     // the dense sub-batch size S: --prefill-chunk, or 512 with a layer-major prompt batch and no chunk size given
     const int S = a.prefill_chunk > 0 ? a.prefill_chunk : (a.prompt_batch > 0 ? 512 : 1);
@@ -686,6 +732,10 @@ int main(int argc, char ** argv) {
     dc.kv_fp4 = a.kv_fp4 || kv_fp4_env;
     if (dc.kv_fp4) std::fprintf(stderr, "kv: compressed KV NVFP4 + indexer keys MXFP4 (--kv-fp4, exact)\n");
     dc.kv_type = a.kv_type;
+    dc.loop_adapter = a.loop_adapter;
+    for (auto & l : a.loras) dc.loras.push_back({l.first, l.second < 0.0f ? a.lora_scale : l.second});
+    dc.loop_passes = a.loop_passes;
+    dc.loop_cd_omega = a.loop_cd_omega;
     if (a.kv_type >= 0) std::fprintf(stderr, "kv: compressed KV + indexer keys as %s (--kv-q8/--kv-type)\n",
                                      ggml_type_name((ggml_type) a.kv_type));
     // --batch-slots N | auto: decided before the dense half loads (its per-slot states are allocated with it).  Off,
@@ -1172,7 +1222,8 @@ int main(int argc, char ** argv) {
             if (!tok_ok) { ferr = "tier.run failed"; return false; }
             if (dprof) { const double t1 = dp_now(); dp[3] += t1 - ta; ta = t1; }
             const float * rsum = rdev ? nullptr : routed1.data();
-            if (fuse_predict && mc.pf_b > 0 && !mc.cpu_only && l + 1 < stage_end) {
+            const bool loop_edge = d.loop_passes() > 1 && (l == d.loop_core_lo() - 1 || l == d.loop_core_hi() - 1);   // the next layer is not l + 1
+            if (fuse_predict && mc.pf_b > 0 && !mc.cpu_only && l + 1 < stage_end && !loop_edge) {
                 int t16[16];
                 if (spec_top > 0 && spec_ahead > 0) {
                     int ahead[16 * 8];
@@ -1228,15 +1279,15 @@ int main(int argc, char ** argv) {
             return true;
         };
         int cur_st = 0;
-        for (int l = 0; l < n_layer; ++l) {
-            const int st = ds41_stage_for_layer(pipe, l);
-            if (pipe.enabled() && st != cur_st) {
-                if (!ds41_sync_stages(pipe, cur_st, st, 0, 1, ferr)) return false;
-                if (!ds41_begin_stage_continued(pipe, st, &tok, 1, pos, false, ferr)) return false;
-                cur_st = st;
-            }
-            if (!one_layer(l)) return false;
-        }
+        if (!ds41_layer_walk(pipe.dense(0), pipe.tier(0), n_layer, [&](int l) -> bool {
+                const int st = ds41_stage_for_layer(pipe, l);
+                if (pipe.enabled() && st != cur_st) {
+                    if (!ds41_sync_stages(pipe, cur_st, st, 0, 1, ferr)) return false;
+                    if (!ds41_begin_stage_continued(pipe, st, &tok, 1, pos, false, ferr)) return false;
+                    cur_st = st;
+                }
+                return one_layer(l);
+            }, ferr)) return false;
         if (dprof && ++dp_n % 64 == 0)
             std::fprintf(stderr, "decode step ms/token: begin %.2f predict %.2f attn_router %.2f tier %.2f finish %.2f spec %.2f (%ld steps)\n",
                          dp[0] / dp_n, dp[1] / dp_n, dp[2] / dp_n, dp[3] / dp_n, dp[4] / dp_n, dp[5] / dp_n, dp_n);
@@ -1278,17 +1329,17 @@ int main(int argc, char ** argv) {
             t0 = now_ms();
             return true;
         };
+        // --loop-adapter: the looped walk, as step and the chunk path (a short serve turn's tokens get every core pass)
         int cur_st = 0;
-        for (int l = 0; l < n_layer; ++l) {
+        return ds41_layer_walk(pipe.dense(0), pipe.tier(0), n_layer, [&](int l) -> bool {
             const int st = ds41_stage_for_layer(pipe, l);
             if (pipe.enabled() && st != cur_st) {
                 if (!ds41_sync_stages(pipe, cur_st, st, 0, m, ferr)) return false;
                 if (!ds41_begin_stage_continued(pipe, st, toks, m, pos, false, ferr)) return false;
                 cur_st = st;
             }
-            if (!run_pm(l)) return false;
-        }
-        return true;
+            return run_pm(l);
+        }, ferr);
     };
     // pass_m + DSpark's main_hidden: vh[t * 3D + j * D ..] = the HC-mean of the state leaving layer dm_layers[j] (=
     // entering the DSpark target layer 37 + j) for pass token t (the STRATA_DUMP_MAIN math, token-major read_state);
@@ -1552,7 +1603,8 @@ int main(int argc, char ** argv) {
                 }
             }
             lap(1);
-            if (passv_fpred && pf_now && l + 1 < stage_end) {
+            const bool pv_loop_edge = d.loop_passes() > 1 && (l == d.loop_core_lo() - 1 || l == d.loop_core_hi() - 1);   // next != l + 1
+            if (passv_fpred && pf_now && l + 1 < stage_end && !pv_loop_edge) {
                 pv_pred.resize((size_t) m * 16);
                 if (!d.finish_predict_multi(l, rdev ? nullptr : crouted_m.data(), l + 1, pv_pred.data())) { ferr = d.last_error(); return false; }
                 pv_pred_ready = true;
@@ -1576,17 +1628,20 @@ int main(int argc, char ** argv) {
             }
             return true;
         };
+        // --loop-adapter: the looped walk (the core runs T times; the taps at 36-38 are past it, so they read the
+        // coda's state as in stock).  Rejected drafts leave nothing behind in the loop's extra rings: core layers
+        // write only window rings, slotted by position with RAW = SWA + 16 spare rows, as the stock ones.
         int cur_st = 0;
-        for (int l = 0; l < n_layer; ++l) {
-            const int st = ds41_stage_for_layer(pipe, l);
-            if (pipe.enabled() && st != cur_st) {
-                pv_pred_ready = false;
-                if (!ds41_sync_stages(pipe, cur_st, st, 0, m, ferr)) return false;
-                if (!ds41_begin_stage_continued(pipe, st, toks, m, pos, false, ferr)) return false;
-                cur_st = st;
-            }
-            if (!pv_layer(l)) return false;
-        }
+        if (!ds41_layer_walk(pipe.dense(0), pipe.tier(0), n_layer, [&](int l) -> bool {
+                const int st = ds41_stage_for_layer(pipe, l);
+                if (pipe.enabled() && st != cur_st) {
+                    pv_pred_ready = false;
+                    if (!ds41_sync_stages(pipe, cur_st, st, 0, m, ferr)) return false;
+                    if (!ds41_begin_stage_continued(pipe, st, toks, m, pos, false, ferr)) return false;
+                    cur_st = st;
+                }
+                return pv_layer(l);
+            }, ferr)) return false;
         vlog.resize((size_t) m * nv);
         if (!head_logits(0, m, vlog.data())) return false;
         lap(3);
@@ -1607,6 +1662,12 @@ int main(int argc, char ** argv) {
     // never end inside the enc-skip replay window (either would run layers 20-39 for an extra batch).  Same kernels and
     // sums per token: the last logits are the narrow batch's bits.
     const bool wide = std::getenv("STRATA_WIDE_PROMPT") && std::atoi(std::getenv("STRATA_WIDE_PROMPT")) != 0;
+    // TEST HOOK (S4a): STRATA_EXL3_PROMPT_VERIFY=1 runs prompt rows through the verify window (run_multi_to_dev) - the
+    // EXL3-capable expert kernel - because the prompt GEMM refuses an EXL3 expert until S4b lands.  Off = unchanged.
+    static const bool x3_prompt_verify = [] {
+        const char* v = std::getenv("STRATA_EXL3_PROMPT_VERIFY");
+        return v && v[0] != '0';
+    }();
     if (wide && (routed_host || mc.cpu_only || pipe.enabled() || !tier.chunk_xdev_ok())) {
         // the dense half no longer copies the MoE input to the host, so a host-row tier call would read stale rows
         std::fprintf(stderr, "ds41_generate: STRATA_WIDE_PROMPT needs one GPU stage with a GPU tier, no remote helper "
@@ -1658,6 +1719,13 @@ int main(int argc, char ** argv) {
 #else
     const char * dfly_path = nullptr;
 #endif
+    // --loop-adapter: DSpark verifies through the looped walk (pass_v), so it stays on (its drafter was trained on stock
+    // hiddens: lower acceptance, same output).  DFly2 reads core-layer rings (28 / 32) that the loop keeps per pass: off.
+    if (!a.loop_adapter.empty() && dfly_path) {
+        std::fprintf(stderr, "loop: --loop-adapter - DFly2 speculative decoding off\n");
+        dfly_path = nullptr;
+    }
+    if (!a.loop_adapter.empty() && dsp_path) std::fprintf(stderr, "loop: --loop-adapter with DSpark (looped verify passes)\n");
     auto open_cache = [&]() -> bool {
         const double toc = now_ms();
         for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).release_pass();
@@ -1828,8 +1896,23 @@ int main(int argc, char ** argv) {
     // prompt's full logits would be 12 GB).  0 = off.
     int tail_keep = 0;
     std::vector<float> tail_logits;
+    // STRATA_SERVE_DUMP_ROWS=1 (12 Dec 2026, packed quality scoring): when <dump dir>/reqNNN.rows exists (int32 row indices
+    // into this request's new tokens, ascending), capture exactly those rows instead of the tail, in that order, into the
+    // same reqNNN.tail.f32.  Lets the scorer pack many cases into one prompt (each expert read once per chunk, not per case).
+    std::vector<int> sel_slot;   // per feed row: output slot or -1 (empty = tail mode)
     auto capture_tail = [&](int n, int row0, int nrows, int dense_row0) -> bool {   // rows [row0, row0+nrows) of this feed
         if (tail_keep <= 0) return true;
+        if (!sel_slot.empty()) {
+            const int hi = std::min(row0 + nrows, (int) sel_slot.size());
+            for (int r = row0; r < hi;) {
+                if (sel_slot[(size_t) r] < 0) { ++r; continue; }
+                int e = r + 1;   // a run of consecutive rows with consecutive slots -> one head call
+                while (e < hi && sel_slot[(size_t) e] == sel_slot[(size_t) (e - 1)] + 1) ++e;
+                if (!head_logits(dense_row0 + (r - row0), e - r, tail_logits.data() + (size_t) sel_slot[(size_t) r] * nv)) return false;
+                r = e;
+            }
+            return true;
+        }
         const int t0 = n - tail_keep, lo = std::max(row0, t0), hi = row0 + nrows;
         if (lo >= hi) return true;
         if (tail_logits.size() != (size_t) tail_keep * (size_t) nv) tail_logits.assign((size_t) tail_keep * (size_t) nv, 0.0f);
@@ -2017,10 +2100,24 @@ int main(int argc, char ** argv) {
                     if (l < 2) vram_log("pre-tier", l);
                     for (int s = d0; s < B; s += piece) {   // the experts for the dense rows (in pieces if the buffers cap)
                         const int pn = std::min(piece, B - s);
-                        const bool ok = wide ? cur_tier->run_chunk_xdev(l, pn, cur_dense->batch_ids() + (size_t) s * top_k,
-                                                                        cur_dense->batch_wts() + (size_t) s * top_k,
-                                                                        cur_dense->batch_fn_dev() + (size_t) s * n_embd,
-                                                                        rdev + (size_t) s * n_embd)
+                        bool ok;
+                        if (x3_prompt_verify && rdev && !wide) {
+                            // TEST HOOK (STRATA_EXL3_PROMPT_VERIFY=1): prompt rows through the VERIFY window
+                            // (run_multi_to_dev, the EXL3-capable kernel) instead of the prompt GEMM, which refuses an
+                            // EXL3 expert (S4a).  The real prompt GEMM is S4b; this exists for the S4a end-to-end gate.
+                            ok = true;
+                            for (int q = s; q < s + pn && ok; q += (int) Ds41MoeTier::kMaxMulti) {
+                                const int nq = std::min<int>(Ds41MoeTier::kMaxMulti, s + pn - q);
+                                ok = cur_tier->run_multi_to_dev(l, nq, cur_dense->batch_ids() + (size_t) q * top_k,
+                                                                cur_dense->batch_wts() + (size_t) q * top_k,
+                                                                cur_dense->batch_fn() + (size_t) q * n_embd,
+                                                                rdev + (size_t) q * n_embd);
+                            }
+                        } else {
+                            ok = wide ? cur_tier->run_chunk_xdev(l, pn, cur_dense->batch_ids() + (size_t) s * top_k,
+                                                                 cur_dense->batch_wts() + (size_t) s * top_k,
+                                                                 cur_dense->batch_fn_dev() + (size_t) s * n_embd,
+                                                                 rdev + (size_t) s * n_embd)
                                       : rdev ? cur_tier->run_chunk_dev(l, pn, cur_dense->batch_ids() + (size_t) s * top_k,
                                                                   cur_dense->batch_wts() + (size_t) s * top_k,
                                                                   cur_dense->batch_fn() + (size_t) s * n_embd,
@@ -2029,6 +2126,7 @@ int main(int argc, char ** argv) {
                                                               cur_dense->batch_wts() + (size_t) s * top_k,
                                                               cur_dense->batch_fn() + (size_t) s * n_embd,
                                                               brouted.data() + (size_t) s * n_embd);
+                        }
                         if (!ok) { ferr = "tier run refused"; return false; }
                     }
                     t0 = now_ms();
@@ -2087,7 +2185,7 @@ int main(int argc, char ** argv) {
                 Ds41Dense * cur_dense = &pipe.dense(0);
                 Ds41MoeTier * cur_tier = &pipe.tier(0);
                 int cur_st = 0;
-                for (int l = 0; l < n_layer; ++l) {
+                if (!ds41_layer_walk(pipe.dense(0), pipe.tier(0), n_layer, [&](int l) -> bool {
                     if (stop_prefill()) return false;
                     const int st = ds41_stage_for_layer(pipe, l);
                     if (pipe.enabled() && st != cur_st) {
@@ -2122,7 +2220,8 @@ int main(int argc, char ** argv) {
                     t0 = now_ms();
                     fd_tier += t0 - t1;
                     if (!cur_dense->finish(l, crouted.data())) { ferr = cur_dense->last_error(); return false; }
-                }
+                    return true;
+                }, ferr)) return false;
                 fd_dense += now_ms() - t0;
                 const double tl = now_ms();
                 if (all_logits) {
@@ -3772,12 +3871,30 @@ int main(int argc, char ** argv) {
                         }
                         if (frb == std::numeric_limits<size_t>::max()) return false;
                         const double g_need = (double) dense.span_graph_bytes(total, SB);
-                        const double room = (double) frb - a.vram_margin_gib * 1073741824.0 - 4.3 * 1073741824.0;
-                        const double room_g = (double) frb - a.vram_margin_gib * 1073741824.0 - 2.5 * 1073741824.0 - g_need;
-                        const int64_t fit = std::min<int64_t>((int64_t) (room / (0.95 * 1048576.0)), (int64_t) (room_g / (0.78 * 1048576.0)));
-                        const bool one = fit >= dh && PB >= dh;
-                        if (one) std::fprintf(stderr, "serve: DSpark kept for a %d-token batch (%lld columns fit with it loaded)\n",
-                                              dh, (long long) fit);
+                        // s28: the width line's own constants - STRATA_WIDE_PROMPT columns (no kept cache here) are 0.44 /
+                        // 0.38 MiB with a 4.3 GiB graph term, not 0.95 / 0.78 + 2.5 (that made every wide batch >= ~5.5K
+                        // columns evict and pay the 2.3-3.3 s reload in its TTFT)
+                        const bool wc = wide;
+                        const double mib_line = wc ? 0.44 : 0.95, mib_g = wc ? 0.38 : 0.78, gib_g = wc ? 4.3 : 2.5;
+                        auto fit_at = [&](double fb) -> int64_t {
+                            const double room = fb - a.vram_margin_gib * 1073741824.0 - 4.3 * 1073741824.0;
+                            const double room_g = fb - a.vram_margin_gib * 1073741824.0 - gib_g * 1073741824.0 - g_need;
+                            return std::max<int64_t>(1, std::min<int64_t>(PB, std::min<int64_t>((int64_t) (room / (mib_line * 1048576.0)),
+                                                                                                (int64_t) (room_g / (mib_g * 1048576.0)))));
+                        };
+                        const int64_t fit = fit_at((double) frb);
+                        bool one = fit >= dh && PB >= dh;
+                        // STRATA_SERVE_DSPARK_EVICT_SWEEPS (s28, default on with wide prompts): keep it too when evicting
+                        // would not save an expert sweep - ceil(dh / width) the same with and without its weights
+                        static const bool ev_sweeps = wide && !(std::getenv("STRATA_SERVE_DSPARK_EVICT_SWEEPS") &&
+                                                                std::atoi(std::getenv("STRATA_SERVE_DSPARK_EVICT_SWEEPS")) == 0);
+                        int64_t fit_wo = 0;
+                        if (!one && ev_sweeps && dsp) {
+                            fit_wo = fit_at((double) frb + (double) dsp->weight_bytes());
+                            one = (dh + fit - 1) / fit <= (dh + fit_wo - 1) / fit_wo;
+                        }
+                        if (one) std::fprintf(stderr, "serve: DSpark kept for a %d-token batch (%lld columns fit with it loaded, %lld without)\n",
+                                              dh, (long long) fit, (long long) fit_wo);
                         return one;
                     };
                     if (dsp && dsp_evict > 0 && dh >= dsp_evict && !one_sweep_now()) {
@@ -3905,6 +4022,24 @@ int main(int argc, char ** argv) {
             static const int dump_tail = std::getenv("STRATA_SERVE_DUMP_TAIL") ? std::atoi(std::getenv("STRATA_SERVE_DUMP_TAIL")) : 0;
             tail_keep = dump_tail > 0 ? std::min(dump_tail, delta) : 0;
             tail_logits.clear();
+            sel_slot.clear();
+            static const bool dump_rows = std::getenv("STRATA_SERVE_DUMP_ROWS") && std::getenv("STRATA_SERVE_DUMP");
+            if (dump_rows) {
+                char nb[48];
+                std::snprintf(nb, sizeof(nb), "/req%03d.rows", n_req);
+                std::ifstream rf(std::string(std::getenv("STRATA_SERVE_DUMP")) + nb, std::ios::binary);
+                if (rf) {
+                    rf.seekg(0, std::ios::end); const std::streamoff sz = rf.tellg(); rf.seekg(0);
+                    std::vector<int32_t> rows((size_t) (sz / 4));
+                    rf.read((char *) rows.data(), (std::streamsize) (rows.size() * 4));
+                    sel_slot.assign((size_t) delta, -1);
+                    int k = 0;
+                    for (int32_t r : rows) if (r >= 0 && r < delta) sel_slot[(size_t) r] = k++;
+                    tail_keep = k;
+                    tail_logits.assign((size_t) k * (size_t) nv, 0.0f);
+                    std::fprintf(stderr, "serve: dump rows: %d selected rows of %d (%s)\n", k, delta, nb + 1);
+                }
+            }
             // VRAM-aware batch width for this turn (feed() halves it again if even this does not fit): the batch's
             // state columns + graph are ~0.48 MiB a column, and the card is shared with whatever else the desktop
             // runs.  This is what lets a big --prompt-batch stay OPT-IN: the engine takes what is actually free.
@@ -4178,6 +4313,14 @@ int main(int argc, char ** argv) {
                 else cache_open = true;
                 ph_open = now_ms() - to0;
             }
+            // STRATA_DSPARK_SAMPLE=1 (opt-in, s25): at temperature > 0 the drafter SAMPLES its block (softmax(logits / T'),
+            // T' = T * STRATA_DSPARK_SAMPLE_T, default 1) and the verify accepts with min(1, p/q) (spec_accept_q) - lossless,
+            // acceptance 1 - TV(p, q) instead of p(argmax q).  T = 0: argmax drafts as before.
+            if (dsp) {
+                static const bool dsp_samp = std::getenv("STRATA_DSPARK_SAMPLE") && std::atoi(std::getenv("STRATA_DSPARK_SAMPLE")) != 0;
+                static const float dsp_samp_t = std::getenv("STRATA_DSPARK_SAMPLE_T") ? (float) std::atof(std::getenv("STRATA_DSPARK_SAMPLE_T")) : 1.0f;
+                dsp->set_sampling(dsp_samp && temp > 0 ? temp * dsp_samp_t : 0.0f, dsp_samp ? rng() : 0);
+            }
             if (ok && dsp && sp_tail > 0) {   // the tail through pass_v (chunks of <= 16); routing as the passes
                 bias_now = pass_bias;
                 apply_bias();
@@ -4271,6 +4414,7 @@ int main(int argc, char ** argv) {
                 }
             }
             tail_keep = 0;
+            sel_slot.clear();
             if (!ok) {
                 if (grammar.active() && (ferr == "grammar has no valid token" || ferr == "nonfinite logits")) {
                     snap_seed_n = cur_seed_n = 0;
@@ -4358,6 +4502,9 @@ int main(int argc, char ** argv) {
             // ---- DSpark speculative sampling (as the one-shot loop: P = last fed position, t = the token for P+1,
             // sp_ids = drafts for P+2..; each verify row's distribution is sample_p's, spec_accept keeps it exact)
             long rq_pass = 0, rq_acc = 0;
+            // STRATA_DSPARK_SAMPLE_STATS=1 (needs STRATA_DSPARK_SAMPLE=1): per verified draft row, the EXPECTED acceptance of an
+            // argmax draft p(argmax q) vs a sampled draft sum_x min(p, q) on the same row - the noise-free A/B of the two rules
+            double ss_det[5] = {0}, ss_tv[5] = {0}; long ss_n[5] = {0};
             // serve pass split (ms summed over this request's passes): verify = pass_v (its own split from pv_ms),
             // sample = sample_dist/spec_accept/sample_p over the verify rows, draft = DSpark step; the rest of the
             // decode wall (emit, lookup, rebalance_tick) is reported as "other"
@@ -4368,6 +4515,7 @@ int main(int argc, char ** argv) {
                 bool dirty = false;
                 std::vector<int> vt;
                 std::vector<std::pair<int, double>> dist;
+                std::vector<float> sp_q;   // STRATA_DSPARK_SAMPLE: the drafter's q for the row being accepted
                 // STRATA_SERVE_LOOKUP=L (s6, opt-in until measured; mab776/Strata-DS4 M11's design): when the context's
                 // last G+1 tokens (STRATA_LOOKUP_NGRAM=G, default 3) occurred earlier in this request (prompt + output),
                 // the tokens that followed them there are the verify pass's drafts instead of DSpark's - an agent's output
@@ -4512,7 +4660,18 @@ int main(int argc, char ** argv) {
                     for (; acc < k; ++acc) {
                         grammar_status = grammar_dist(trial, vlog.data() + (size_t) (r0 + acc) * nv, nv, temp, tk, top_p, min_p, dist);
                         if (grammar_status <= 0) break;
-                        if (!spec_accept(dist, dr[acc], rng, tn)) break;
+                        if (!is_lk && dsp && dsp->draft_q(acc, sp_q)) {
+                            static const bool ss_on = std::getenv("STRATA_DSPARK_SAMPLE_STATS") != nullptr;
+                            if (ss_on && acc < 5) {
+                                int qa = 0;
+                                for (int v = 1; v < (int) sp_q.size(); ++v) if (sp_q[(size_t) v] > sp_q[(size_t) qa]) qa = v;
+                                double pa = 0, tv = 0;
+                                for (const auto & c : dist) { if (c.first == qa) pa = c.second; tv += std::min(c.second, (double) sp_q[(size_t) c.first]); }
+                                ss_det[acc] += pa; ss_tv[acc] += tv; ++ss_n[acc];
+                            }
+                            if (!spec_accept_q(dist, dr[acc], sp_q, rng, tn)) break;
+                        }
+                        else if (!spec_accept(dist, dr[acc], rng, tn)) break;
                         trial.accept(dr[acc]);
                         // Later verify rows are unreachable once an accepted draft ends the reply.
                         if (grammar.active() && is_stop(dr[acc])) { tn = dr[acc]; ++acc; break; }
@@ -4700,6 +4859,11 @@ int main(int argc, char ** argv) {
             if (rq_pass > 0)
                 std::fprintf(stderr, "serve: DSpark %ld passes, %.2f tokens/pass (all requests %.2f)\n", rq_pass,
                              1.0 + (double) rq_acc / rq_pass, 1.0 + (double) sv_acc / std::max(1L, sv_pass));
+                if (ss_n[0] > 0) {
+                    std::fprintf(stderr, "serve: DSpark sample stats (expected acceptance per draft row: argmax p(argmax q) / sampled 1-TV, n):");
+                    for (int r = 0; r < 5; ++r) if (ss_n[r]) std::fprintf(stderr, " r%d %.3f/%.3f n%ld", r, ss_det[r] / ss_n[r], ss_tv[r] / ss_n[r], ss_n[r]);
+                    std::fputc('\n', stderr);
+                }
             if (rq_pass > 0) {
                 const double n = (double) rq_pass;
                 std::fprintf(stderr, "serve: pass split %.2f ms/pass = verify %.2f (dense %.2f, tier %.2f, taps %.2f, logits %.2f) "
