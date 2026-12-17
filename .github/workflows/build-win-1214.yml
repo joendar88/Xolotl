@@ -14,6 +14,7 @@ jobs:
       - run: |
           git config --global core.autocrlf false
           bash tools/xolotl/fetch-llama.sh third_party/llama
+          python -c "p='tools/v41/engine/ds41_generate.cpp'; s=open(p,encoding='utf-8').read(); open(p,'w',encoding='utf-8').write('#ifdef _WIN32\n#include <stdlib.h>\n#define setenv(k,v,o) _putenv_s(k,v)\n#endif\n'+s)"
           cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_GGML_CUDA=ON -DSTRATA_MMQ_KQUANTS=ON -DCMAKE_CUDA_ARCHITECTURES="120a" -DSTRATA_GGML_DIR=third_party/llama -DSTRATA_DSV41_FQ_OP=ON -DSTRATA_DSV41_HC_MIX=ON
           ninja -C build-win -j 3 ds41_generate
       - uses: actions/upload-artifact@v4
@@ -22,7 +23,6 @@ jobs:
           path: |
             build-win/**/*.exe
             build-win/**/*.dll
-
 
 
 
