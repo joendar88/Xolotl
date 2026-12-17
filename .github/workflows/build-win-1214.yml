@@ -8,9 +8,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ilammy/msvc-dev-cmd@v1
-      - uses: Jimver/cuda-toolkit@v0.2.20
+      - uses: Jimver/cuda-toolkit@v0.2.36
         with:
-          cuda: 13.1.0
+          cuda: '13.1.0'
       - run: |
           git config --global core.autocrlf false
           bash tools/xolotl/fetch-llama.sh third_party/llama
@@ -22,6 +22,7 @@ jobs:
           path: |
             build-win/**/*.exe
             build-win/**/*.dll
+
 
 
 
