@@ -15,8 +15,9 @@ jobs:
           git config --global core.autocrlf false
           bash tools/xolotl/fetch-llama.sh third_party/llama
           python -c "p='tools/v41/engine/ds41_generate.cpp'; s=open(p,encoding='utf-8').read(); open(p,'w',encoding='utf-8').write('#ifdef _WIN32\n#include <stdlib.h>\n#ifndef setenv\nstatic inline int setenv(const char* k, const char* v, int o) { (void)o; return _putenv_s(k, v); }\n#endif\n#endif\n'+s)"
-          cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_GGML_CUDA=ON -DSTRATA_MMQ_KQUANTS=ON -DCMAKE_CUDA_ARCHITECTURES="70" -DSTRATA_GGML_DIR=third_party/llama -DSTRATA_DSV41_FQ_OP=ON -DSTRATA_DSV41_HC_MIX=ON
+          cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_GGML_CUDA=ON -DSTRATA_MMQ_KQUANTS=ON -DCMAKE_CUDA_ARCHITECTURES="70" -DSTRATA_EXPERIMENTAL_SM60=ON -DSTRATA_GGML_DIR=third_party/llama -DSTRATA_DSV41_FQ_OP=ON -DSTRATA_DSV41_HC_MIX=ON
           ninja -C build-win -j 3 ds41_generate strata
+
       - uses: actions/upload-artifact@v4
         with:
           name: xolotl-win-v100-sm70
