@@ -8,6 +8,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ilammy/msvc-dev-cmd@v1
+      - name: Free Disk Space
+        shell: pwsh
+        run: |
+          Remove-Item -Path "C:\ProgramData\Chocolatey" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path "C:\Android" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path "C:\Program Files\dotnet" -Recurse -Force -ErrorAction SilentlyContinue
       - uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: '12.8.0'
@@ -16,7 +22,7 @@ jobs:
           bash tools/xolotl/fetch-llama.sh third_party/llama
           python -c "p='tools/v41/engine/ds41_generate.cpp'; s=open(p,encoding='utf-8').read(); open(p,'w',encoding='utf-8').write('#ifdef _WIN32\n#include <stdlib.h>\n#ifndef setenv\nstatic inline int setenv(const char* k, const char* v, int o) { (void)o; return _putenv_s(k, v); }\n#endif\n#endif\n'+s)"
           cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_GGML_CUDA=ON -DSTRATA_MMQ_KQUANTS=ON -DCMAKE_CUDA_ARCHITECTURES="70" -DSTRATA_EXPERIMENTAL_SM60=ON -DSTRATA_GGML_DIR=third_party/llama -DSTRATA_DSV41_FQ_OP=ON -DSTRATA_DSV41_HC_MIX=ON
-          python -c "p='build-win/build.ninja'; s=open(p,encoding='utf-8').read(); open(p,'w',encoding='utf-8').write('\n'.join([l.replace('compute_70,code=sm_70','compute_80,code=sm_80').replace('arch=compute_70','arch=compute_80') if 'strata_exl3_coop' in l else l for l in s.splitlines()]))"
+          python -c "import shutil; lines=[l.replace('compute_70,code=sm_70','compute_80,code=sm_80').replace('arch=compute_70','arch=compute_80') if 'strata_exl3_coop' in l else l for l in open('build-win/build.ninja',encoding='utf-8')]; open('build-win/build.ninja.tmp','w',encoding='utf-8').writelines(lines); shutil.move('build-win/build.ninja.tmp','build-win/build.ninja')"
           ninja -C build-win -j 3 ds41_generate strata
 
       - uses: actions/upload-artifact@v4
